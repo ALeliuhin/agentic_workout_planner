@@ -14,30 +14,23 @@ from aiogram.types import Message, user
 from aiogram.utils.markdown import hbold
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 
-sys.path.append(str(Path(__file__).resolve().parents[2]))
+from src.core import settings
 from src.test import generate_simple_response
 
 # Note: The original code was taken from the official aiogram website
 # https://docs.aiogram.dev/
 
 
-load_dotenv()
+# Import settings from src.core.config and assign the required variables
+TG_BOT_TOKEN = settings.TG_BOT_TOKEN
 
-# Bot token that can be obtained via https://t.me/BotFather
-TG_BOT_TOKEN = getenv('TG_BOT_TOKEN')
+WEB_SERVER_HOST = settings.WEB_SERVER_HOST
+WEB_SERVER_PORT = settings.WEB_SERVER_PORT
 
-# Webserver settings
-WEB_SERVER_HOST = getenv('WEB_SERVER_HOST') # bind localhost only to prevent any external access
-# Port for incoming request from reverse proxy. Should be any available port
-WEB_SERVER_PORT = getenv('WEB_SERVER_PORT')
+WEBHOOK_PATH = settings.WEBHOOK_PATH
+WEBHOOK_SECRET = settings.WEBHOOK_SECRET
+BASE_WEBHOOK_URL = settings.BASE_WEBHOOK_URL
 
-# Path to webhook route, on which Telegram will send requests
-WEBHOOK_PATH = getenv('WEBHOOK_PATH')
-# Secret key to validate requests from Telegram (optional)
-WEBHOOK_SECRET = getenv('WEBHOOK_SECRET')
-# Base URL for webhook will be used to generate webhook URL for Telegram,
-# in this example it is used public DNS with HTTPS support
-BASE_WEBHOOK_URL = getenv('BASE_WEBHOOK_URL')
 
 # All handlers should be attached to the Router (or Dispatcher)
 router = Router()
