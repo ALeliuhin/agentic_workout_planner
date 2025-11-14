@@ -1,1 +1,0 @@
-from .invoke import generate_simple_response

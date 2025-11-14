@@ -1,21 +1,15 @@
 import logging
 import sys
-from os import getenv
-from dotenv import load_dotenv
-from pathlib import Path
 
 from aiohttp import web
 
-from aiogram import Bot, Dispatcher, Router
+from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.filters import CommandStart
-from aiogram.types import Message, user
-from aiogram.utils.markdown import hbold
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 
 from src.core import settings
-from src.test import generate_simple_response
+from src.app.handlers.router import router
 
 # Note: The original code was taken from the official aiogram website
 # https://docs.aiogram.dev/
@@ -31,31 +25,6 @@ WEBHOOK_PATH = settings.WEBHOOK_PATH
 WEBHOOK_SECRET = settings.WEBHOOK_SECRET
 BASE_WEBHOOK_URL = settings.BASE_WEBHOOK_URL
 
-
-# All handlers should be attached to the Router (or Dispatcher)
-router = Router()
-
-
-@router.message(CommandStart())
-async def command_start_handler(message: Message) -> None:
-    """
-    This handler receives messages with `/start` command
-    """
-    await message.answer(f"Hello, {hbold(message.from_user.full_name)}!")
-
-
-@router.message()
-async def llm_request_handler(message: Message) -> None:
-    """
-    By default, message handler will handle all message types (like text, photo, sticker etc.)
-    """
-    try:
-        user_input = message.text 
-        # Send an llm response
-        response = await generate_simple_response(user_input)
-        await message.answer(response)
-    except TypeError:
-        await message.answer("Nice try!")
 
 async def on_startup(bot: Bot) -> None:
     """

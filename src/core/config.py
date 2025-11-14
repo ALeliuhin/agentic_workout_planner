@@ -1,13 +1,20 @@
 from pydantic_settings import BaseSettings
-from pydantic import Field
+from pydantic import Field, ConfigDict
 from typing import Optional
 from dotenv import load_dotenv
 
-# Load once at module import
+
 load_dotenv()
+
 
 class Settings(BaseSettings):
     """Application settings with validation"""
+    
+    model_config = ConfigDict(
+        env_file=".env",
+        case_sensitive=True,
+        extra="ignore"  # Ignore extra environment variables
+    )
     
     # Telegram Bot
     TG_BOT_TOKEN: str = Field(..., description="Telegram bot token")
@@ -29,9 +36,5 @@ class Settings(BaseSettings):
     # LLM
     MODEL_NAME: str
     MODEL_BASE_URL: str
-    
-    class Config:
-        env_file = ".env"
-        case_sensitive = True
 
 settings = Settings()
