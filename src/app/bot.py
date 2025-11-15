@@ -26,6 +26,13 @@ WEBHOOK_SECRET = settings.WEBHOOK_SECRET
 BASE_WEBHOOK_URL = settings.BASE_WEBHOOK_URL
 
 
+# Initialize Bot instance with default bot properties which will be passed to all API calls
+bot = Bot(
+    token=TG_BOT_TOKEN, 
+    default=DefaultBotProperties(parse_mode=ParseMode.HTML)
+)
+
+
 async def on_startup(bot: Bot) -> None:
     """
     If you have a self-signed SSL certificate, then you will need to send a public
@@ -42,9 +49,6 @@ def main() -> None:
 
     # Register startup hook to initialize webhook
     dp.startup.register(on_startup)
-
-    # Initialize Bot instance with default bot properties which will be passed to all API calls
-    bot = Bot(token=TG_BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 
     # Create aiohttp.web.Application instance
     app = web.Application()

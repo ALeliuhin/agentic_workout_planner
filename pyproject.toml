@@ -8,6 +8,7 @@ dependencies = [
     "aiogram>=3.22.0",
     "dotenv>=0.9.9",
     "faster-whisper>=1.2.1",
+    "ffmpeg-python>=0.2.0",
     "langchain-ollama>=1.0.0",
     "langchain[openai]>=1.0.5",
     "pydantic-settings>=2.11.0",
