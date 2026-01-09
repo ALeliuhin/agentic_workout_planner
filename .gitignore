@@ -16,3 +16,4 @@ wheels/
 test/
 tests/
 files/
+.run-server.sh

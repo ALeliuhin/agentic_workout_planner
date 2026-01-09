@@ -6,9 +6,8 @@ from aiogram.types import Message
 from aiogram.utils.markdown import hbold
 
 from src.core import settings
-from src.utils import download_file_from_telegram
-from src.utils import convert_ogg_to_wav
-from src.utils import convert_audio_to_text
+from src.utils import process_audio_message
+from src.agents.prompt_agent import generate_simple_response
 
 
 WEBHOOK_PATH = settings.WEBHOOK_PATH
@@ -33,13 +32,18 @@ async def audio_message_handler(message: Message) -> None:
 
     try:
         audio_file_id = message.voice.file_id
-        ogg_path = await download_file_from_telegram(message.bot, audio_file_id)
-        wav_path = convert_ogg_to_wav(ogg_path=ogg_path)
-        transcribed_text = convert_audio_to_text(wav_path)
-        await status_message.edit_text(transcribed_text)
+        user_id = message.from_user.id
+        
+        # Process audio: download, convert, transcribe, and cleanup files automatically
+        transcribed_text = await process_audio_message(message.bot, audio_file_id, user_id)
+        
+        # Generate and send response (files are already deleted at this point)
+        response_audio = await generate_simple_response(transcribed_text)
+        await status_message.edit_text(response_audio)
 
     except Exception as e:
         await message.answer("Error occurred when transcribing audio.")
+        logging.exception("Error processing audio message")
     
 
 @router.message()
@@ -50,7 +54,7 @@ async def text_request_handler(message: Message) -> None:
     try:
         user_input = message.text 
         # Send an llm response
-        # response = await generate_simple_response(user_input)
+        response_text = await generate_simple_response(user_input)
         await message.answer(user_input)
     except TypeError:
         await message.answer("Nice try!")
