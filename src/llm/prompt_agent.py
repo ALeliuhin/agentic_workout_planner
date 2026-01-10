@@ -4,6 +4,7 @@ import asyncio
 from pydantic import BaseModel, Field
 from langchain.messages import HumanMessage
 from langchain_ollama import OllamaLLM, ChatOllama
+from langchain_core.tools import tool
 
 dotenv.load_dotenv()
 
@@ -24,3 +25,4 @@ async def generate_simple_response(prompt: str, structured: bool = False) -> str
     response = await chat_model.ainvoke(prompt)
     # ChatOllama returns AIMessage
     return response.content if hasattr(response, "content") else str(response)
+

@@ -11,3 +11,9 @@ wheels/
 
 # Environment
 .env
+
+# Test files
+test/
+tests/
+files/
+.run-server.sh
