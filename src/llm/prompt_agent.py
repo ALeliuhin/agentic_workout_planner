@@ -1,17 +1,12 @@
-import dotenv
-import os
 import asyncio
 from pydantic import BaseModel, Field
 from langchain.messages import HumanMessage
 from langchain_ollama import OllamaLLM, ChatOllama
 from langchain_core.tools import tool
 
-dotenv.load_dotenv()
+from src.core import settings
 
-MODEL = os.getenv('MODEL_NAME')
-MODEL_BASE_URL = os.getenv('MODEL_BASE_URL')
-
-chat_model = ChatOllama(model=MODEL, base_url=MODEL_BASE_URL)
+chat_model = ChatOllama(model=settings.MODEL_NAME, base_url=settings.MODEL_BASE_URL)
 
 # class WorkoutSession(BaseModel):
 #     exercises: list[str] = Field(description="Workout exercises throughout the session")

@@ -10,11 +10,6 @@ from src.utils import process_audio_message
 from src.llm.prompt_agent import generate_simple_response
 
 
-WEBHOOK_PATH = settings.WEBHOOK_PATH
-WEBHOOK_SECRET = settings.WEBHOOK_SECRET
-BASE_WEBHOOK_URL = settings.BASE_WEBHOOK_URL
-
-
 router = Router()
 
 
@@ -58,11 +53,3 @@ async def text_request_handler(message: Message) -> None:
         await message.answer(user_input)
     except TypeError:
         await message.answer("Nice try!")
-
-
-async def on_startup(bot: Bot) -> None:
-    """
-    If you have a self-signed SSL certificate, then you will need to send a public
-    certificate to Telegram
-    """
-    await bot.set_webhook(f"{BASE_WEBHOOK_URL}{WEBHOOK_PATH}", secret_token=WEBHOOK_SECRET)
