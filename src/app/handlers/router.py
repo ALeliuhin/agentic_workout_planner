@@ -7,7 +7,7 @@ from aiogram.utils.markdown import hbold
 
 from src.core import settings
 from src.utils import process_audio_message
-from src.agents.prompt_agent import generate_simple_response
+from src.llm.prompt_agent import generate_simple_response
 
 
 WEBHOOK_PATH = settings.WEBHOOK_PATH
