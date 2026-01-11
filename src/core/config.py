@@ -36,5 +36,6 @@ class Settings(BaseSettings):
     # LLM
     MODEL_NAME: str
     MODEL_BASE_URL: str
+    GOOGLE_API_KEY: Optional[str] = Field(default=None, description="Google Gemini API key")
 
 settings = Settings()
