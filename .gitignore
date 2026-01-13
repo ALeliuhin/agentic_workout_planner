@@ -17,3 +17,7 @@ test/
 tests/
 files/
 .run-server.sh
+test_app.sh
+
+# Docs
+SETUP.md

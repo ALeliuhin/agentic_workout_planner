@@ -34,8 +34,6 @@ class Settings(BaseSettings):
     DB_NAME: str = Field(..., description="Database name")
     
     # LLM
-    MODEL_NAME: str
-    MODEL_BASE_URL: str
-    GOOGLE_API_KEY: Optional[str] = Field(default=None, description="Google Gemini API key")
+    GEMINI_API_KEY: str = Field(..., description="Google Gemini API key")
 
 settings = Settings()

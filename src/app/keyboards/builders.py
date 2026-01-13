@@ -65,6 +65,10 @@ def create_location_selection_keyboard(
     # Adjust button layout: 1 button per row for better readability
     builder.adjust(1)
     
+    # Add "Generate without location" button
+    builder.button(text="⚡ Generate without location", callback_data=f"{CALLBACK_PREFIX_LOCATION_SELECT}none")
+    builder.adjust(1)
+    
     # Add cancel button if requested
     if include_cancel:
         builder.button(text="❌ Cancel", callback_data=f"{CALLBACK_PREFIX_CANCEL}location_selection")
