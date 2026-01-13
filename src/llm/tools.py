@@ -62,76 +62,77 @@ def create_crud_tools(engine: Engine, user_db_id: int) -> List:
             location_type: Type of location (e.g., 'gym', 'street', 'wrestling gym')
         
         Returns:
-            Success message with location ID or error
+            Success message or error
         """
         try:
             location, created = location_repo.get_or_create(user_db_id, name, location_type)
             if created:
-                return f"Successfully added location '{name}' (ID: {location.id})"
+                return f"Successfully added location '{name}'"
             else:
-                return f"Location '{name}' already exists (ID: {location.id})"
+                return f"Location '{name}' already exists"
         except Exception as e:
             return f"Error adding location: {str(e)}"
     
     @tool
-    def update_location(location_id: int, name: Optional[str] = None, location_type: Optional[str] = None) -> str:
+    def update_location(location_name: str, new_name: Optional[str] = None, location_type: Optional[str] = None) -> str:
         """
-        Update an existing location.
+        Update an existing location by name.
         
         Args:
-            location_id: ID of the location to update
-            name: New name (optional)
+            location_name: Name of the location to update
+            new_name: New name (optional)
             location_type: New type (optional)
         
         Returns:
             Success message or error
         """
         try:
-            # Verify location belongs to user
-            location = location_repo.get_by_id(location_id)
+            # Find location by name
+            location = location_repo.get_by_user_and_name(user_db_id, location_name)
             if not location or location.user_id != user_db_id:
-                return f"Error: Location with ID {location_id} not found or doesn't belong to user"
+                return f"Error: Location '{location_name}' not found"
             
-            result = location_repo.update(location_id, name=name, location_type=location_type)
+            result = location_repo.update(location.id, name=new_name, location_type=location_type)
             if result:
-                return f"Successfully updated location (ID: {location_id})"
+                updated_name = new_name if new_name else location_name
+                return f"Successfully updated location '{updated_name}'"
             return "No updates were made"
         except Exception as e:
             return f"Error updating location: {str(e)}"
     
     @tool
-    def delete_location(location_id: int) -> str:
+    def delete_location(location_name: str) -> str:
         """
-        Delete a location and all its equipment.
+        Delete a location and all its equipment by name.
         
         Args:
-            location_id: ID of the location to delete
+            location_name: Name of the location to delete
         
         Returns:
             Success message or error
         """
         try:
-            # Verify location belongs to user
-            location = location_repo.get_by_id(location_id)
+            # Find location by name
+            location = location_repo.get_by_user_and_name(user_db_id, location_name)
             if not location or location.user_id != user_db_id:
-                return f"Error: Location with ID {location_id} not found or doesn't belong to user"
+                return f"Error: Location '{location_name}' not found"
             
-            success = location_repo.delete(location_id)
+            success = location_repo.delete(location.id)
             if success:
-                return f"Successfully deleted location (ID: {location_id})"
-            return f"Error: Could not delete location (ID: {location_id})"
+                return f"Successfully deleted location '{location_name}'"
+            return f"Error: Could not delete location '{location_name}'"
         except Exception as e:
             return f"Error deleting location: {str(e)}"
     
     @tool
-    def add_equipment(location_id: int, equipment_type: str, 
+    def add_equipment(location_name: str, equipment_type: str, 
                      weight: Optional[float] = None, max_weight: Optional[float] = None) -> str:
         """
-        Add equipment to a location.
+        Add equipment to a location by location name.
         
         Args:
-            location_id: ID of the location
-            equipment_type: Type of equipment (e.g., 'pull-up bar', 'dumbbells')
+            location_name: Name of the location
+            equipment_type: Type of equipment (e.g., 'pull-up bar', 'dumbbells', 'deadlift bar', 'bench press bar', 'squat rack')
             weight: Weight of equipment in kg (optional)
             max_weight: Maximum weight for equipment in kg (optional)
         
@@ -139,29 +140,30 @@ def create_crud_tools(engine: Engine, user_db_id: int) -> List:
             Success message or error
         """
         try:
-            # Verify location belongs to user
-            location = location_repo.get_by_id(location_id)
+            # Find location by name
+            location = location_repo.get_by_user_and_name(user_db_id, location_name)
             if not location or location.user_id != user_db_id:
-                return f"Error: Location with ID {location_id} not found or doesn't belong to user"
+                return f"Error: Location '{location_name}' not found"
             
             equipment, created = equipment_repo.get_or_create(
-                user_db_id, location_id, equipment_type, weight=weight, max_weight=max_weight
+                user_db_id, location.id, equipment_type, weight=weight, max_weight=max_weight
             )
             if created:
-                return f"Successfully added equipment '{equipment_type}' to location (ID: {equipment.id})"
+                return f"Successfully added equipment '{equipment_type}' to location '{location_name}'"
             else:
-                return f"Equipment '{equipment_type}' already exists at this location (ID: {equipment.id})"
+                return f"Equipment '{equipment_type}' already exists at location '{location_name}'"
         except Exception as e:
             return f"Error adding equipment: {str(e)}"
     
     @tool
-    def update_equipment(equipment_id: int, weight: Optional[float] = None, 
+    def update_equipment(location_name: str, equipment_type: str, weight: Optional[float] = None, 
                         max_weight: Optional[float] = None) -> str:
         """
-        Update equipment properties.
+        Update equipment properties by location name and equipment type.
         
         Args:
-            equipment_id: ID of the equipment to update
+            location_name: Name of the location where equipment is located
+            equipment_type: Type of equipment to update
             weight: New weight in kg (optional)
             max_weight: New max weight in kg (optional)
         
@@ -169,39 +171,50 @@ def create_crud_tools(engine: Engine, user_db_id: int) -> List:
             Success message or error
         """
         try:
-            # Verify equipment belongs to user
-            equipment = equipment_repo.get_by_id(equipment_id)
-            if not equipment or equipment.user_id != user_db_id:
-                return f"Error: Equipment with ID {equipment_id} not found or doesn't belong to user"
+            # Find location by name
+            location = location_repo.get_by_user_and_name(user_db_id, location_name)
+            if not location or location.user_id != user_db_id:
+                return f"Error: Location '{location_name}' not found"
             
-            result = equipment_repo.update(equipment_id, weight=weight, max_weight=max_weight)
+            # Find equipment by location and type
+            equipment = equipment_repo.get_by_user_location_and_type(user_db_id, location.id, equipment_type)
+            if not equipment or equipment.user_id != user_db_id:
+                return f"Error: Equipment '{equipment_type}' not found at location '{location_name}'"
+            
+            result = equipment_repo.update(equipment.id, weight=weight, max_weight=max_weight)
             if result:
-                return f"Successfully updated equipment (ID: {equipment_id})"
+                return f"Successfully updated equipment '{equipment_type}' at location '{location_name}'"
             return "No updates were made"
         except Exception as e:
             return f"Error updating equipment: {str(e)}"
     
     @tool
-    def delete_equipment(equipment_id: int) -> str:
+    def delete_equipment(location_name: str, equipment_type: str) -> str:
         """
-        Delete equipment.
+        Delete equipment by location name and equipment type.
         
         Args:
-            equipment_id: ID of the equipment to delete
+            location_name: Name of the location where equipment is located
+            equipment_type: Type of equipment to delete
         
         Returns:
             Success message or error
         """
         try:
-            # Verify equipment belongs to user
-            equipment = equipment_repo.get_by_id(equipment_id)
-            if not equipment or equipment.user_id != user_db_id:
-                return f"Error: Equipment with ID {equipment_id} not found or doesn't belong to user"
+            # Find location by name
+            location = location_repo.get_by_user_and_name(user_db_id, location_name)
+            if not location or location.user_id != user_db_id:
+                return f"Error: Location '{location_name}' not found"
             
-            success = equipment_repo.delete(equipment_id)
+            # Find equipment by location and type
+            equipment = equipment_repo.get_by_user_location_and_type(user_db_id, location.id, equipment_type)
+            if not equipment or equipment.user_id != user_db_id:
+                return f"Error: Equipment '{equipment_type}' not found at location '{location_name}'"
+            
+            success = equipment_repo.delete(equipment.id)
             if success:
-                return f"Successfully deleted equipment (ID: {equipment_id})"
-            return f"Error: Could not delete equipment (ID: {equipment_id})"
+                return f"Successfully deleted equipment '{equipment_type}' from location '{location_name}'"
+            return f"Error: Could not delete equipment '{equipment_type}' from location '{location_name}'"
         except Exception as e:
             return f"Error deleting equipment: {str(e)}"
     
@@ -211,58 +224,87 @@ def create_crud_tools(engine: Engine, user_db_id: int) -> List:
         Get all locations associated with the user.
         
         Returns:
-            JSON string with locations information
+            Formatted string with locations information (no IDs)
         """
         try:
             locations = location_repo.get_by_user_id(user_db_id)
             if not locations:
                 return "No locations found for user"
             
-            locations_data = []
+            location_lines = []
             for loc in locations:
-                locations_data.append({
-                    "id": loc.id,
-                    "name": loc.name,
-                    "type": getattr(loc, "type", None)
-                })
+                loc_str = f"• {loc.name}"
+                if getattr(loc, "type", None):
+                    loc_str += f" (type: {getattr(loc, 'type')})"
+                location_lines.append(loc_str)
             
-            import json
-            return json.dumps(locations_data, indent=2)
+            return "\n".join(location_lines)
         except Exception as e:
             return f"Error retrieving locations: {str(e)}"
     
     @tool
-    def get_location_equipment(location_id: int) -> str:
+    def get_location_equipment(location_name: str) -> str:
         """
-        Get all equipment at a specific location.
+        Get all equipment at a specific location by name.
         
         Args:
-            location_id: ID of the location
+            location_name: Name of the location
         
         Returns:
-            JSON string with equipment information
+            Formatted string with equipment information (no IDs)
         """
         try:
-            # Verify location belongs to user
-            location = location_repo.get_by_id(location_id)
+            # Find location by name
+            location = location_repo.get_by_user_and_name(user_db_id, location_name)
             if not location or location.user_id != user_db_id:
-                return f"Error: Location with ID {location_id} not found or doesn't belong to user"
+                return f"Error: Location '{location_name}' not found"
             
-            equipment_list = equipment_repo.get_by_location_id(location_id)
+            equipment_list = equipment_repo.get_by_location_id(location.id)
             if not equipment_list:
-                return f"No equipment found at location (ID: {location_id})"
+                return f"No equipment found at location '{location_name}'"
             
-            equipment_data = []
+            equipment_lines = []
             for eq in equipment_list:
-                equipment_data.append({
-                    "id": eq.id,
-                    "type": eq.type,
-                    "weight": getattr(eq, "weight", None),
-                    "max_weight": getattr(eq, "max_weight", None)
-                })
+                eq_str = f"• {eq.type}"
+                if getattr(eq, "weight", None):
+                    eq_str += f" (weight: {getattr(eq, 'weight')}kg)"
+                if getattr(eq, "max_weight", None):
+                    eq_str += f" (max: {getattr(eq, 'max_weight')}kg)"
+                equipment_lines.append(eq_str)
             
-            import json
-            return json.dumps(equipment_data, indent=2)
+            return "\n".join(equipment_lines)
+        except Exception as e:
+            return f"Error retrieving equipment: {str(e)}"
+    
+    @tool
+    def get_all_equipment() -> str:
+        """
+        Get all equipment for the user, grouped by location.
+        
+        Returns:
+            Formatted string with all equipment information (no IDs)
+        """
+        try:
+            locations = location_repo.get_by_user_id(user_db_id)
+            if not locations:
+                return "No locations found"
+            
+            result_lines = []
+            for loc in locations:
+                equipment_list = equipment_repo.get_by_location_id(loc.id)
+                result_lines.append(f"{loc.name}:")
+                if equipment_list:
+                    for eq in equipment_list:
+                        eq_str = f"  • {eq.type}"
+                        if getattr(eq, "weight", None):
+                            eq_str += f" (weight: {getattr(eq, 'weight')}kg)"
+                        if getattr(eq, "max_weight", None):
+                            eq_str += f" (max: {getattr(eq, 'max_weight')}kg)"
+                        result_lines.append(eq_str)
+                else:
+                    result_lines.append("  No equipment")
+            
+            return "\n".join(result_lines)
         except Exception as e:
             return f"Error retrieving equipment: {str(e)}"
     
@@ -276,6 +318,7 @@ def create_crud_tools(engine: Engine, user_db_id: int) -> List:
         delete_equipment,
         get_user_locations,
         get_location_equipment,
+        get_all_equipment,
     ]
 
 
@@ -292,7 +335,7 @@ def create_workout_generation_tool(llm) -> List:
     from src.llm.models import WorkoutPlan
     
     @tool
-    def generate_workout_plan(
+    async def generate_workout_plan(
         location_name: Optional[str] = None,
         location_type: Optional[str] = None,
         equipment_info: Optional[str] = None,
@@ -300,53 +343,36 @@ def create_workout_generation_tool(llm) -> List:
         user_height: Optional[float] = None,
         user_weight: Optional[float] = None,
     ) -> str:
-        """
-        Generate a workout plan based on location, equipment, and user data.
-        
-        Args:
-            location_name: Name of the location
-            location_type: Type of location (e.g., 'gym', 'street')
-            equipment_info: JSON string with equipment information
-            workout_type: Type of workout (e.g., 'strength', 'cardio', 'jogging')
-            user_height: User height in cm
-            user_weight: User weight in kg
-        
-        Returns:
-            JSON string with workout plan (exercises, workout_time, description)
-        """
+        """Generate a workout plan. Equipment info is comma-separated equipment names."""
         try:
-            # Build prompt for workout generation
-            prompt_parts = ["Generate a workout plan with the following information:"]
-            
-            if user_height and user_weight:
-                prompt_parts.append(f"User: {user_weight} kg, {user_height} cm tall")
+            prompt = f"Generate a workout plan."
             
             if location_name:
-                location_desc = f"Location: {location_name}"
+                prompt += f" Location: {location_name}"
                 if location_type:
-                    location_desc += f" ({location_type})"
-                prompt_parts.append(location_desc)
+                    prompt += f" ({location_type})"
             
             if equipment_info:
-                prompt_parts.append(f"Available equipment: {equipment_info}")
+                prompt += f"\nEquipment available: {equipment_info}"
+                prompt += f"\nIMPORTANT: Only include exercises that use the listed equipment OR require no equipment (bodyweight exercises like push-ups, squats, jumping jacks, burpees, planks, lunges, etc.)."
+            else:
+                prompt += f"\nIMPORTANT: Only include bodyweight exercises that require no equipment (push-ups, squats, jumping jacks, burpees, planks, lunges, etc.)."
             
             if workout_type:
-                prompt_parts.append(f"Workout type: {workout_type}")
+                prompt += f"\nWorkout type: {workout_type}"
             
-            prompt_parts.append("\nGenerate a structured workout plan with exercises, estimated time, and description.")
-            prompt = "\n".join(prompt_parts)
+            # Don't include user data in prompt - keep it generic
             
-            # Use structured output
             structured_llm = llm.with_structured_output(WorkoutPlan)
-            workout_plan = structured_llm.invoke(prompt)
+            workout_plan = await structured_llm.ainvoke(prompt)
             
             import json
             return json.dumps({
                 "exercises": workout_plan.exercises,
                 "workout_time": workout_plan.workout_time,
                 "description": workout_plan.description
-            }, indent=2)
+            })
         except Exception as e:
-            return f"Error generating workout plan: {str(e)}"
+            return f"Error: {str(e)}"
     
     return [generate_workout_plan]
