@@ -27,7 +27,7 @@ RUN uv sync --frozen
 COPY . .
 
 # Expose the webhook port
-EXPOSE 8080
+EXPOSE 3002
 
 # Set Python path to include the src directory
 ENV PYTHONPATH=/app
