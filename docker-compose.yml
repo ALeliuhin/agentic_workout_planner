@@ -1,0 +1,60 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: telegram_bot_postgres
+    environment:
+      POSTGRES_USER: ${DB_USER:-postgres}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-postgres}
+      POSTGRES_DB: ${DB_NAME:-telegram_bot_db}
+    ports:
+      - "${DB_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-postgres}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - bot_network
+
+  bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: telegram_bot_app
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      # Telegram Bot
+      TG_BOT_TOKEN: ${TG_BOT_TOKEN}
+      
+      # Webhook Configuration
+      WEB_SERVER_HOST: ${WEB_SERVER_HOST:-0.0.0.0}
+      WEB_SERVER_PORT: ${WEB_SERVER_PORT:-3002}
+      WEBHOOK_PATH: ${WEBHOOK_PATH:-/webhook}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET}
+      BASE_WEBHOOK_URL: ${BASE_WEBHOOK_URL}
+      
+      # Database Configuration
+      DB_USER: ${DB_USER:-postgres}
+      DB_PASSWORD: ${DB_PASSWORD:-postgres}
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: ${DB_NAME:-telegram_bot_db}
+      
+      # LLM Configuration
+      GEMINI_API_KEY: ${GEMINI_API_KEY}
+    ports:
+      - "${WEB_SERVER_PORT:-3002}:${WEB_SERVER_PORT:-3002}"
+    restart: unless-stopped
+    networks:
+      - bot_network
+
+volumes:
+  postgres_data:
+
+networks:
+  bot_network:
+    driver: bridge

@@ -1,0 +1,798 @@
+"""
+LangGraph-based agent for processing workout bot requests.
+
+Flow:
+1. Sanitize: Check if request is related to workouts or CRUD operations
+2. Check Intent: Determine if request is workout generation or CRUD
+3. Process: Provide locations and equipment context, execute appropriate tools
+"""
+
+from typing import TypedDict, Annotated, Literal
+from typing_extensions import NotRequired
+import json
+import operator
+
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
+from langgraph.graph import StateGraph, END
+from sqlalchemy.engine import Engine
+
+from src.core import settings
+from src.llm.models import (
+    IntentClassification,
+    WorkoutPlanRequest,
+    WorkoutPlan,
+    CRUDOperation,
+    AgentState,
+)
+from src.llm.tools import create_crud_tools, create_workout_generation_tool
+from src.db.repositories.user_repository import UserRepository
+from src.db.repositories.location_repository import LocationRepository
+from src.db.repositories.equipment_repository import EquipmentRepository
+
+
+class GraphState(TypedDict):
+    """State for the LangGraph agent."""
+    user_id: int
+    user_db_id: NotRequired[int]
+    user_input: str
+    messages: Annotated[list, operator.add]
+    intent: NotRequired[str]
+    
+    # User data
+    user_height: NotRequired[float]
+    user_weight: NotRequired[float]
+    user_locations: NotRequired[list]  # List of locations with their equipment
+    locations_with_equipment: NotRequired[str]  # Formatted string for LLM context
+    
+    # Workout generation
+    workout_request: NotRequired[dict]
+    workout_plan: NotRequired[dict]
+    selected_location_id: NotRequired[int | str]
+    selected_location_equipment: NotRequired[list]  # Equipment for selected location
+    
+    # CRUD operation
+    crud_result: NotRequired[str]
+    
+    # Response
+    response_text: NotRequired[str]
+    requires_keyboard: NotRequired[bool]
+    keyboard_type: NotRequired[str]
+    keyboard_data: NotRequired[dict]
+    
+    # Error
+    error: NotRequired[str]
+    is_sanitized: NotRequired[bool]  # Whether request passed sanitization
+
+
+def initialize_llm() -> ChatGoogleGenerativeAI:
+    """Initialize Google Gemini LLM."""
+    if not settings.GEMINI_API_KEY:
+        raise ValueError("GEMINI_API_KEY must be set in environment variables")
+    
+    return ChatGoogleGenerativeAI(
+        model="gemini-2.0-flash",
+        google_api_key=settings.GEMINI_API_KEY,
+        temperature=0.7,
+    )
+
+
+class WorkoutBotAgent:
+    """LangGraph agent for processing workout bot requests."""
+    
+    # Predefined responses for non-workout/CRUD requests
+    PREDEFINED_RESPONSES = {
+        "greeting": "Hello! I'm your workout assistant. I can help you generate workout plans or manage your locations and equipment. What would you like to do?",
+        "general": "I'm a workout assistant bot. I can help you with:\n• Generating workout plans\n• Managing your locations and equipment\n• Updating your fitness data\n\nWhat would you like to do?",
+    }
+    
+    def __init__(self, engine: Engine):
+        self.engine = engine
+        self.llm = initialize_llm()
+        self.user_repo = UserRepository(engine)
+        self.location_repo = LocationRepository(engine)
+        self.equipment_repo = EquipmentRepository(engine)
+        
+        # Build the graph
+        self.graph = self._build_graph()
+    
+    def _build_graph(self) -> StateGraph:
+        """Build the LangGraph state graph with clear flow."""
+        workflow = StateGraph(GraphState)
+        
+        # Add nodes in order: Load -> Sanitize -> Check Intent -> Process -> Format
+        workflow.add_node("load_user_data", self._load_user_data)
+        workflow.add_node("sanitize", self._sanitize_request)
+        workflow.add_node("check_intent", self._check_intent)
+        workflow.add_node("handle_workout", self._handle_workout_generation)
+        workflow.add_node("handle_crud", self._handle_crud_operation)
+        workflow.add_node("handle_query", self._handle_query)
+        workflow.add_node("execute_tools", self._execute_tools)
+        workflow.add_node("format_response", self._format_response)
+        
+        # Set entry point
+        workflow.set_entry_point("load_user_data")
+        
+        # Add edges
+        workflow.add_edge("load_user_data", "sanitize")
+        workflow.add_conditional_edges(
+            "sanitize",
+            self._route_after_sanitize,
+            {
+                "continue": "check_intent",
+                "respond": "format_response",
+            }
+        )
+        workflow.add_conditional_edges(
+            "check_intent",
+            self._route_after_intent,
+            {
+                "workout": "handle_workout",
+                "crud": "handle_crud",
+                "query": "handle_query",
+            }
+        )
+        workflow.add_edge("handle_workout", "execute_tools")
+        workflow.add_edge("handle_crud", "execute_tools")
+        workflow.add_edge("handle_query", "format_response")
+        workflow.add_edge("execute_tools", "format_response")
+        workflow.add_edge("format_response", END)
+        
+        return workflow.compile()
+    
+    def _load_user_data(self, state: GraphState) -> GraphState:
+        """Load user data from database, including locations with their equipment."""
+        try:
+            tg_id = state["user_id"]
+            user = self.user_repo.get_by_tg_id(tg_id)
+            
+            if not user:
+                # Create user if doesn't exist
+                user, _ = self.user_repo.get_or_create(tg_id, None)
+            
+            state["user_db_id"] = user.id
+            state["user_height"] = getattr(user, "height", None)
+            state["user_weight"] = getattr(user, "weight", None)
+            
+            # Load locations
+            locations = self.location_repo.get_by_user_id(user.id)
+            
+            # Load all equipment for the user
+            all_equipment = self.equipment_repo.get_by_user_id(user.id)
+            
+            # Group equipment by location_id
+            equipment_by_location = {}
+            for eq in all_equipment:
+                loc_id = eq.location_id
+                if loc_id not in equipment_by_location:
+                    equipment_by_location[loc_id] = []
+                equipment_by_location[loc_id].append({
+                    "id": eq.id,
+                    "type": eq.type,
+                    "weight": getattr(eq, "weight", None),
+                    "max_weight": getattr(eq, "max_weight", None)
+                })
+            
+            # Build locations list with their equipment
+            locations_with_equipment = []
+            for loc in locations:
+                loc_equipment = equipment_by_location.get(loc.id, [])
+                locations_with_equipment.append({
+                    "id": loc.id,
+                    "name": loc.name,
+                    "type": getattr(loc, "type", None),
+                    "equipment": loc_equipment
+                })
+            
+            state["user_locations"] = locations_with_equipment
+            
+            # Format locations and equipment for LLM context
+            context_lines = []
+            if locations_with_equipment:
+                context_lines.append("Available locations and equipment:")
+                for loc in locations_with_equipment:
+                    loc_str = f"- {loc['name']}"
+                    if loc.get("type"):
+                        loc_str += f" (type: {loc['type']})"
+                    context_lines.append(loc_str)
+                    if loc.get("equipment"):
+                        for eq in loc["equipment"]:
+                            eq_str = f"  • {eq['type']}"
+                            if eq.get("weight"):
+                                eq_str += f" (weight: {eq['weight']}kg)"
+                            if eq.get("max_weight"):
+                                eq_str += f" (max: {eq['max_weight']}kg)"
+                            context_lines.append(eq_str)
+                    else:
+                        context_lines.append("  • No equipment recorded")
+            else:
+                context_lines.append("No locations or equipment recorded yet.")
+            
+            state["locations_with_equipment"] = "\n".join(context_lines)
+            
+            return state
+        except Exception as e:
+            state["error"] = f"Error loading user data: {str(e)}"
+            return state
+    
+    def _sanitize_request(self, state: GraphState) -> GraphState:
+        """
+        Step 1: Sanitize - Check if request is related to workouts or CRUD operations.
+        If not, mark for preexisting response.
+        """
+        try:
+            user_input = state["user_input"].lower().strip()
+            
+            # Keywords related to workouts
+            workout_keywords = [
+                "workout", "exercise", "training", "plan", "recommend", "suggest",
+                "routine", "session", "fitness", "gym", "train", "work out"
+            ]
+            
+            # Keywords related to CRUD operations
+            crud_keywords = [
+                "add", "update", "delete", "remove", "change", "set", "create",
+                "edit", "modify", "store", "save", "record"
+            ]
+            
+            # Keywords related to queries (show/view/list)
+            query_keywords = [
+                "show", "view", "list", "see", "display", "what", "my locations",
+                "my equipment", "my data", "my height", "my weight", "equipments"
+            ]
+            
+            # Check if input contains workout, CRUD, or query keywords
+            is_workout_related = any(kw in user_input for kw in workout_keywords)
+            is_crud_related = any(kw in user_input for kw in crud_keywords)
+            is_query_related = any(kw in user_input for kw in query_keywords)
+            
+            # Check for greetings
+            greetings = ["hello", "hi", "hey", "greetings", "good morning", "good afternoon", "good evening"]
+            is_greeting = any(greeting in user_input for greeting in greetings)
+            
+            if is_greeting:
+                state["is_sanitized"] = False
+                state["response_text"] = self.PREDEFINED_RESPONSES["greeting"]
+                state["requires_keyboard"] = False
+                return state
+            
+            if is_workout_related or is_crud_related or is_query_related:
+                state["is_sanitized"] = True
+            else:
+                # Not related to workouts, CRUD, or queries - use predefined response
+                state["is_sanitized"] = False
+                state["response_text"] = self.PREDEFINED_RESPONSES["general"]
+                state["requires_keyboard"] = False
+            
+            return state
+        except Exception as e:
+            state["error"] = f"Error sanitizing request: {str(e)}"
+            state["is_sanitized"] = True  # Continue processing on error
+            return state
+    
+    def _route_after_sanitize(self, state: GraphState) -> Literal["continue", "respond"]:
+        """Route after sanitization - continue if sanitized, respond if not."""
+        if state.get("is_sanitized", True):
+            return "continue"
+        return "respond"
+    
+    def _check_intent(self, state: GraphState) -> GraphState:
+        """
+        Step 2: Check Intent - Determine if request is workout generation or CRUD.
+        Provide locations and equipment context to LLM for better understanding.
+        """
+        try:
+            user_input = state["user_input"]
+            locations_context = state.get("locations_with_equipment", "")
+            
+            # Use LLM to classify intent with context
+            prompt = f"""Classify the user's intent. The user has the following locations and equipment:
+
+{locations_context}
+
+User request: "{user_input}"
+
+Classify as:
+- "workout_generation" if the user wants to generate a workout plan or get exercise recommendations
+- "crud_operation" if the user wants to add, update, delete, or modify their data (locations, equipment, weight, height)
+- "query" if the user wants to view/show/see/list their data (locations, equipment, height, weight, data)
+
+Return only one word: "workout_generation", "crud_operation", or "query"."""
+            
+            response = self.llm.invoke(prompt)
+            intent_text = response.content.strip().lower()
+            
+            if "workout" in intent_text:
+                state["intent"] = "workout_generation"
+            elif "crud" in intent_text:
+                state["intent"] = "crud_operation"
+            elif "query" in intent_text or "show" in intent_text or "view" in intent_text:
+                state["intent"] = "query"
+            else:
+                # Default to query if unclear (safer than assuming workout)
+                state["intent"] = "query"
+            
+            # Initialize messages for tool execution
+            state["messages"] = [HumanMessage(content=user_input)]
+            
+            return state
+        except Exception as e:
+            state["error"] = f"Error checking intent: {str(e)}"
+            state["intent"] = "workout_generation"  # Default
+            return state
+    
+    def _route_after_intent(self, state: GraphState) -> Literal["workout", "crud", "query"]:
+        """Route to appropriate handler based on intent."""
+        intent = state.get("intent", "query")
+        if intent == "crud_operation":
+            return "crud"
+        elif intent == "query":
+            return "query"
+        return "workout"
+    
+    def _handle_workout_generation(self, state: GraphState) -> GraphState:
+        """
+        Handle workout generation request.
+        LLM should see all locations and equipment to select the best match.
+        """
+        try:
+            user_input = state["user_input"]
+            locations_with_equipment = state.get("user_locations", [])
+            locations_context = state.get("locations_with_equipment", "")
+            selected_location_id = state.get("selected_location_id")
+            
+            # If location was pre-selected from keyboard
+            if selected_location_id == "none":
+                state["workout_request"] = {
+                    "location_id": None,
+                    "location_name": None,
+                    "location_type": None,
+                    "equipment": [],
+                }
+                return state
+            elif selected_location_id:
+                # Find selected location
+                selected_location = next(
+                    (loc for loc in locations_with_equipment if loc["id"] == selected_location_id),
+                    None
+                )
+                if selected_location:
+                    state["workout_request"] = {
+                        "location_id": selected_location["id"],
+                        "location_name": selected_location["name"],
+                        "location_type": selected_location.get("type"),
+                        "equipment": selected_location.get("equipment", []),
+                    }
+                    state["selected_location_equipment"] = selected_location.get("equipment", [])
+                    return state
+            
+            # Use LLM to select the best matching location and extract workout details
+            prompt = f"""You are helping a user generate a workout plan. The user has the following locations and equipment:
+
+                {locations_context}
+
+                User request: "{user_input}"
+
+                Your task:
+                1. Select the most appropriate location based on the user's description (e.g., if they say "street workout spot near my university" and there's a location named "workout spot near uni", select that one)
+                2. Extract workout details (workout type, duration preferences, etc.)
+
+                Return a JSON object with:
+                - "location_id": the ID of the selected location (or null if no location matches or user doesn't want to use a location)
+                - "location_name": the name of the selected location (or null)
+                - "location_type": the type of the selected location (or null)
+                - "workout_type": type of workout requested (e.g., "strength", "cardio", "full body", or null)
+                - "requires_location_selection": true if user has locations but none were clearly specified
+
+                Only return valid JSON, no other text."""
+                            
+            try:
+                response = self.llm.invoke(prompt)
+                # Try to extract JSON from response
+                content = response.content.strip()
+                if "```json" in content:
+                    content = content.split("```json")[1].split("```")[0].strip()
+                elif "```" in content:
+                    content = content.split("```")[1].split("```")[0].strip()
+                
+                # Find JSON object
+                start = content.find("{")
+                end = content.rfind("}") + 1
+                if start >= 0 and end > start:
+                    json_str = content[start:end]
+                    workout_request = json.loads(json_str)
+                else:
+                    raise ValueError("No JSON found in response")
+            except Exception as e:
+                # Fallback: try structured output
+                try:
+                    structured_llm = self.llm.with_structured_output(WorkoutPlanRequest)
+                    workout_request_obj = structured_llm.invoke(prompt)
+                    workout_request = workout_request_obj.model_dump()
+                except:
+                    workout_request = {"location_id": None, "location_name": None, "workout_type": None, "requires_location_selection": False}
+            
+            # If location was selected (by ID or name), find it and get equipment
+            location_id = workout_request.get("location_id")
+            location_name = workout_request.get("location_name")
+            
+            selected_location = None
+            if location_id:
+                # Try to find by ID first
+                selected_location = next(
+                    (loc for loc in locations_with_equipment if loc["id"] == location_id),
+                    None
+                )
+            
+            if not selected_location and location_name:
+                # Try to find by name (case-insensitive, partial match)
+                location_name_lower = location_name.lower().strip()
+                for loc in locations_with_equipment:
+                    if location_name_lower in loc["name"].lower() or loc["name"].lower() in location_name_lower:
+                        selected_location = loc
+                        break
+            
+            if selected_location:
+                workout_request["location_id"] = selected_location["id"]
+                workout_request["location_name"] = selected_location["name"]
+                workout_request["location_type"] = selected_location.get("type")
+                workout_request["equipment"] = selected_location.get("equipment", [])
+                state["selected_location_equipment"] = selected_location.get("equipment", [])
+            
+            # Check if location selection is needed
+            if workout_request.get("requires_location_selection") and locations_with_equipment:
+                state["requires_keyboard"] = True
+                state["keyboard_type"] = "location_selection"
+                state["keyboard_data"] = {"locations": [
+                    {"id": loc["id"], "name": loc["name"], "type": loc.get("type")}
+                    for loc in locations_with_equipment
+                ]}
+                state["response_text"] = "Which location would you like to use for your workout?"
+                return state
+            
+            state["workout_request"] = workout_request
+            return state
+        except Exception as e:
+            state["error"] = f"Error handling workout generation: {str(e)}"
+            return state
+    
+    def _handle_crud_operation(self, state: GraphState) -> GraphState:
+        """
+        Handle CRUD operation request.
+        LLM should see all locations and equipment for context.
+        """
+        # Add system message with locations and equipment context
+        locations_context = state.get("locations_with_equipment", "")
+        system_message = f"""You are a workout assistant helping the user manage their data.
+
+The user has the following locations and equipment:
+
+{locations_context}
+
+Execute the requested operation (add, update, or delete) using the available tools. 
+
+IMPORTANT RULES:
+1. When the user refers to a location, use the location NAME (not ID) to find the best match. Never mention location IDs to the user - only use location names.
+2. When adding a location with equipment in one request (e.g., "add wrestling gym, there I have deadlift bar (260 kg max)"), you MUST:
+   - First call add_location with the location name and type
+   - Then call add_equipment for EACH piece of equipment mentioned, using the location name
+   - Extract max_weight from phrases like "at most X kg", "max X kg", "X kg at most", "X kg max"
+   - Extract weight from phrases like "X kg" when it's not clearly a max weight
+3. Equipment type names should be normalized (e.g., "squat rag" should be "squat rack", "deadlift bar" is correct, "bench press bar" is correct)
+4. Always use location names, never location IDs, in all tool calls."""
+        
+        state["messages"].append(SystemMessage(content=system_message))
+        return state
+    
+    def _handle_query(self, state: GraphState) -> GraphState:
+        """
+        Handle query requests (show/view/list data).
+        Format responses directly from loaded data without using tools.
+        """
+        try:
+            user_input = state["user_input"].lower()
+            locations_with_equipment = state.get("user_locations", [])
+            user_height = state.get("user_height")
+            user_weight = state.get("user_weight")
+            
+            response_parts = []
+            
+            # Check what user wants to see
+            if "location" in user_input:
+                if locations_with_equipment:
+                    response_parts.append("Your locations:")
+                    for loc in locations_with_equipment:
+                        loc_str = f"• {loc['name']}"
+                        if loc.get("type"):
+                            loc_str += f" (type: {loc['type']})"
+                        response_parts.append(loc_str)
+                else:
+                    response_parts.append("You don't have any locations stored yet.")
+            
+            if "equipment" in user_input or "equip" in user_input:
+                # Check if user specified a location
+                location_specified = False
+                specified_location_name = None
+                
+                # Try to find location name in user input
+                for loc in locations_with_equipment:
+                    if loc["name"].lower() in user_input:
+                        location_specified = True
+                        specified_location_name = loc["name"]
+                        break
+                
+                if location_specified:
+                    # Show equipment for specific location
+                    loc = next((l for l in locations_with_equipment if l["name"] == specified_location_name), None)
+                    if loc:
+                        response_parts.append(f"Equipment at {loc['name']}:")
+                        if loc.get("equipment"):
+                            for eq in loc["equipment"]:
+                                eq_str = f"• {eq['type']}"
+                                if eq.get("weight"):
+                                    eq_str += f" (weight: {eq['weight']}kg)"
+                                if eq.get("max_weight"):
+                                    eq_str += f" (max: {eq['max_weight']}kg)"
+                                response_parts.append(eq_str)
+                        else:
+                            response_parts.append("No equipment recorded at this location.")
+                else:
+                    # Show all equipment grouped by location
+                    if locations_with_equipment:
+                        response_parts.append("Your equipment:")
+                        for loc in locations_with_equipment:
+                            if loc.get("equipment"):
+                                response_parts.append(f"\n{loc['name']}:")
+                                for eq in loc["equipment"]:
+                                    eq_str = f"  • {eq['type']}"
+                                    if eq.get("weight"):
+                                        eq_str += f" (weight: {eq['weight']}kg)"
+                                    if eq.get("max_weight"):
+                                        eq_str += f" (max: {eq['max_weight']}kg)"
+                                    response_parts.append(eq_str)
+                            else:
+                                response_parts.append(f"\n{loc['name']}: No equipment recorded")
+                    else:
+                        response_parts.append("You don't have any equipment stored yet.")
+            
+            if "height" in user_input or "weight" in user_input or ("data" in user_input and ("my" in user_input or "show" in user_input)):
+                response_parts.append("Your data:")
+                if user_height:
+                    response_parts.append(f"• Height: {user_height} cm")
+                else:
+                    response_parts.append("• Height: Not set")
+                
+                if user_weight:
+                    response_parts.append(f"• Weight: {user_weight} kg")
+                else:
+                    response_parts.append("• Weight: Not set")
+            
+            if not response_parts:
+                # Generic query - show everything
+                response_parts.append("Your data:")
+                
+                if user_height or user_weight:
+                    if user_height:
+                        response_parts.append(f"• Height: {user_height} cm")
+                    if user_weight:
+                        response_parts.append(f"• Weight: {user_weight} kg")
+                
+                if locations_with_equipment:
+                    response_parts.append("\nLocations:")
+                    for loc in locations_with_equipment:
+                        loc_str = f"• {loc['name']}"
+                        if loc.get("type"):
+                            loc_str += f" (type: {loc['type']})"
+                        response_parts.append(loc_str)
+            
+            state["response_text"] = "\n".join(response_parts) if response_parts else "I'm not sure what you'd like to see. Try asking about your locations, equipment, or data."
+            state["requires_keyboard"] = False
+            
+            return state
+        except Exception as e:
+            state["error"] = f"Error handling query: {str(e)}"
+            return state
+    
+    async def _execute_tools(self, state: GraphState) -> GraphState:
+        """
+        Execute tools based on the current state.
+        For workout generation: use only equipment from selected location + no-equipment exercises.
+        For CRUD: use CRUD tools with location/equipment context.
+        """
+        try:
+            user_db_id = state.get("user_db_id")
+            if not user_db_id:
+                state["error"] = "User database ID not found"
+                return state
+            
+            intent = state.get("intent")
+            
+            if intent == "workout_generation":
+                # Workout generation flow
+                workout_req = state.get("workout_request", {})
+                
+                if not workout_req:
+                    state["error"] = "No workout request found"
+                    return state
+                
+                # Get equipment for selected location
+                equipment_list = workout_req.get("equipment", [])
+                equipment_types = [eq.get("type", "") for eq in equipment_list] if equipment_list else []
+                equipment_info = ", ".join(equipment_types) if equipment_types else None
+                
+                # Build prompt for workout generation
+                # Important: Only use exercises with available equipment OR no equipment required
+                prompt = f"""Generate a workout plan.
+
+                    Location: {workout_req.get('location_name', 'Not specified')}
+                    Location Type: {workout_req.get('location_type', 'Not specified')}
+                    Available Equipment: {equipment_info if equipment_info else 'None (bodyweight only)'}
+                    Workout Type: {workout_req.get('workout_type', 'Not specified')}
+
+                    IMPORTANT: Only include exercises that:
+                    1. Use the available equipment listed above, OR
+                    2. Require no equipment (bodyweight exercises like push-ups, squats, jumping jacks, burpees, planks, etc.)
+
+                    Do NOT include exercises that require equipment not listed above."""
+                
+                # Generate workout plan
+                workout_tools = create_workout_generation_tool(self.llm)
+                workout_tool = workout_tools[0]
+                
+                try:
+                    result = await workout_tool.ainvoke({
+                        "location_name": workout_req.get("location_name"),
+                        "location_type": workout_req.get("location_type"),
+                        "equipment_info": equipment_info,
+                        "workout_type": workout_req.get("workout_type"),
+                    })
+                    
+                    # Parse result
+                    try:
+                        workout_data = json.loads(result)
+                        state["workout_plan"] = workout_data
+                    except:
+                        # If result is not JSON, try to extract structured data
+                        structured_llm = self.llm.with_structured_output(WorkoutPlan)
+                        workout_plan_obj = await structured_llm.ainvoke(prompt)
+                        state["workout_plan"] = workout_plan_obj.model_dump()
+                except Exception as e:
+                    state["error"] = f"Error generating workout: {str(e)}"
+                
+            elif intent == "crud_operation":
+                # CRUD operation flow
+                crud_tools = create_crud_tools(self.engine, user_db_id)
+                llm_with_tools = self.llm.bind_tools(crud_tools)
+                
+                messages = state.get("messages", [])
+                if not messages:
+                    state["error"] = "No messages to process"
+                    return state
+                
+                # Invoke LLM with tools
+                response = await llm_with_tools.ainvoke(messages)
+                
+                # Execute tool calls if any
+                if hasattr(response, "tool_calls") and response.tool_calls:
+                    tool_map = {tool.name: tool for tool in crud_tools}
+                    tool_results = []
+                    
+                    for tool_call in response.tool_calls:
+                        if isinstance(tool_call, dict):
+                            tool_name = tool_call.get("name")
+                            tool_args = tool_call.get("args", {})
+                        else:
+                            tool_name = getattr(tool_call, "name", None)
+                            tool_args = getattr(tool_call, "args", {})
+                        
+                        tool = tool_map.get(tool_name)
+                        
+                        if tool:
+                            try:
+                                import asyncio
+                                if asyncio.iscoroutinefunction(tool.invoke):
+                                    result = await tool.ainvoke(tool_args)
+                                else:
+                                    result = tool.invoke(tool_args)
+                                tool_results.append(f"Tool {tool_name} result: {result}")
+                            except Exception as e:
+                                tool_results.append(f"Tool {tool_name} error: {str(e)}")
+                    
+                    # Add tool results and get final response
+                    messages.append(response)
+                    messages.append(HumanMessage(content="\n".join(tool_results)))
+                    final_response = await llm_with_tools.ainvoke(messages)
+                    
+                    state["messages"] = messages
+                    state["crud_result"] = final_response.content
+                else:
+                    # No tool calls, use direct response
+                    state["crud_result"] = response.content
+                    state["messages"].append(response)
+            
+            return state
+        except Exception as e:
+            state["error"] = f"Error executing tools: {str(e)}"
+            return state
+    
+    def _format_response(self, state: GraphState) -> GraphState:
+        """Format final response."""
+        if state.get("error"):
+            state["response_text"] = f"An error occurred: {state['error']}"
+            state["requires_keyboard"] = False
+            return state
+        
+        # If response_text already set (e.g., from sanitize or location selection), use it
+        if state.get("response_text"):
+            return state
+        
+        intent = state.get("intent")
+        
+        if intent == "workout_generation":
+            if state.get("workout_plan"):
+                workout = state["workout_plan"]
+                response = f"Here's your workout plan:\n\n"
+                response += f"Exercises:\n"
+                for i, exercise in enumerate(workout.get("exercises", []), 1):
+                    response += f"{i}. {exercise}\n"
+                response += f"\nEstimated time: {workout.get('workout_time', 0)} minutes"
+                description = workout.get("description", "")
+                if description:
+                    response += f"\n\n{description}"
+                state["response_text"] = response
+                state["requires_keyboard"] = False
+            elif state.get("requires_keyboard"):
+                # Response already set in handle_workout
+                pass
+            else:
+                state["response_text"] = "I need more information to generate your workout plan. Please specify a location or equipment."
+        
+        elif intent == "crud_operation":
+            if state.get("crud_result"):
+                state["response_text"] = state["crud_result"]
+            else:
+                state["response_text"] = "Operation completed successfully."
+            state["requires_keyboard"] = False
+        
+        elif intent == "query":
+            # Query responses are already formatted in _handle_query
+            if not state.get("response_text"):
+                state["response_text"] = "I'm not sure what you'd like to see. Try asking about your locations, equipment, or data."
+            state["requires_keyboard"] = False
+        
+        else:
+            state["response_text"] = "I'm not sure what you're asking for. Please try asking for a workout plan or to update your data."
+            state["requires_keyboard"] = False
+        
+        return state
+    
+    async def process(self, user_id: int, user_input: str, selected_location_id: int | str = None) -> dict:
+        """
+        Process a user request.
+        
+        Args:
+            user_id: Telegram user ID
+            user_input: User's message text
+            selected_location_id: Optional pre-selected location ID (for callback queries)
+        
+        Returns:
+            Dictionary with response_text, requires_keyboard, keyboard_type, keyboard_data
+        """
+        initial_state = {
+            "user_id": user_id,
+            "user_input": user_input,
+            "messages": [],
+        }
+        
+        if selected_location_id:
+            initial_state["selected_location_id"] = selected_location_id
+        
+        # Run the graph
+        final_state = await self.graph.ainvoke(initial_state)
+        
+        return {
+            "response_text": final_state.get("response_text", "No response generated"),
+            "requires_keyboard": final_state.get("requires_keyboard", False),
+            "keyboard_type": final_state.get("keyboard_type"),
+            "keyboard_data": final_state.get("keyboard_data"),
+        }
