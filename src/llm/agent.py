@@ -11,6 +11,7 @@ from typing import TypedDict, Annotated, Literal
 from typing_extensions import NotRequired
 import json
 import operator
+import re
 
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
@@ -53,6 +54,8 @@ class GraphState(TypedDict):
     
     # CRUD operation
     crud_result: NotRequired[str]
+    pending_equipment_addition: NotRequired[dict]  # For location disambiguation
+    ambiguous_locations: NotRequired[list]  # List of similar location names
     
     # Response
     response_text: NotRequired[str]
@@ -217,53 +220,49 @@ class WorkoutBotAgent:
     
     def _sanitize_request(self, state: GraphState) -> GraphState:
         """
-        Step 1: Sanitize - Check if request is related to workouts or CRUD operations.
-        If not, mark for preexisting response.
+        Step 1: Sanitize - Check if request is related to workouts, CRUD operations, or queries.
+        Uses LLM to understand the request intent, not keyword matching.
         """
         try:
-            user_input = state["user_input"].lower().strip()
+            user_input = state["user_input"]
+            locations_context = state.get("locations_with_equipment", "")
             
-            # Keywords related to workouts
-            workout_keywords = [
-                "workout", "exercise", "training", "plan", "recommend", "suggest",
-                "routine", "session", "fitness", "gym", "train", "work out"
-            ]
+            # Use LLM to determine if request is valid
+            prompt = f"""Determine if the user's request is related to:
+1. Workout generation (generating workout plans, exercise recommendations)
+2. CRUD operations (adding, updating, deleting locations, equipment, or user data like height/weight)
+3. Queries (viewing/showing/listing their data: locations, equipment, height, weight)
+4. Greetings (hello, hi, etc.)
+5. None of the above (general chat, unrelated requests)
+
+User request: "{user_input}"
+
+Available locations and equipment:
+{locations_context}
+
+Respond with ONE word:
+- "valid" if the request is related to workouts, CRUD, queries, or greetings
+- "invalid" if the request is unrelated or unclear
+
+If it's a greeting, respond with "greeting" instead."""
             
-            # Keywords related to CRUD operations
-            crud_keywords = [
-                "add", "update", "delete", "remove", "change", "set", "create",
-                "edit", "modify", "store", "save", "record"
-            ]
+            response = self.llm.invoke(prompt)
+            result = response.content.strip().lower()
             
-            # Keywords related to queries (show/view/list)
-            query_keywords = [
-                "show", "view", "list", "see", "display", "what", "my locations",
-                "my equipment", "my data", "my height", "my weight", "equipments"
-            ]
-            
-            # Check if input contains workout, CRUD, or query keywords
-            is_workout_related = any(kw in user_input for kw in workout_keywords)
-            is_crud_related = any(kw in user_input for kw in crud_keywords)
-            is_query_related = any(kw in user_input for kw in query_keywords)
-            
-            # Check for greetings
-            greetings = ["hello", "hi", "hey", "greetings", "good morning", "good afternoon", "good evening"]
-            is_greeting = any(greeting in user_input for greeting in greetings)
-            
-            if is_greeting:
+            if "greeting" in result:
                 state["is_sanitized"] = False
                 state["response_text"] = self.PREDEFINED_RESPONSES["greeting"]
                 state["requires_keyboard"] = False
                 return state
             
-            if is_workout_related or is_crud_related or is_query_related:
-                state["is_sanitized"] = True
-            else:
-                # Not related to workouts, CRUD, or queries - use predefined response
+            if "invalid" in result:
                 state["is_sanitized"] = False
-                state["response_text"] = self.PREDEFINED_RESPONSES["general"]
+                state["response_text"] = "I'm sorry, I can only help you with workout plans and managing your locations, equipment, and fitness data. What would you like to do?"
                 state["requires_keyboard"] = False
+                return state
             
+            # Valid request - continue processing
+            state["is_sanitized"] = True
             return state
         except Exception as e:
             state["error"] = f"Error sanitizing request: {str(e)}"
@@ -302,14 +301,15 @@ Return only one word: "workout_generation", "crud_operation", or "query"."""
             response = self.llm.invoke(prompt)
             intent_text = response.content.strip().lower()
             
+            # Parse intent from LLM response
             if "workout" in intent_text:
                 state["intent"] = "workout_generation"
             elif "crud" in intent_text:
                 state["intent"] = "crud_operation"
-            elif "query" in intent_text or "show" in intent_text or "view" in intent_text:
+            elif "query" in intent_text:
                 state["intent"] = "query"
             else:
-                # Default to query if unclear (safer than assuming workout)
+                # Default to query if unclear
                 state["intent"] = "query"
             
             # Initialize messages for tool execution
@@ -456,13 +456,93 @@ Return only one word: "workout_generation", "crud_operation", or "query"."""
             state["error"] = f"Error handling workout generation: {str(e)}"
             return state
     
+    def _find_similar_locations(self, location_name: str, locations: list) -> list:
+        """
+        Find locations with similar names to the given location name.
+        Returns list of matching locations.
+        """
+        location_name_lower = location_name.lower().strip()
+        similar = []
+        
+        for loc in locations:
+            loc_name = loc["name"].lower()
+            # Check if location name contains the search term or vice versa
+            if location_name_lower in loc_name or loc_name in location_name_lower:
+                # Check if it's not an exact match (exact matches don't need disambiguation)
+                if location_name_lower != loc_name:
+                    similar.append(loc)
+        
+        return similar
+    
     def _handle_crud_operation(self, state: GraphState) -> GraphState:
         """
         Handle CRUD operation request.
         LLM should see all locations and equipment for context.
+        Checks for ambiguous location names when adding equipment.
         """
-        # Add system message with locations and equipment context
+        user_input = state["user_input"]
+        locations_with_equipment = state.get("user_locations", [])
         locations_context = state.get("locations_with_equipment", "")
+        
+        # Check if this is an equipment addition request with a potentially ambiguous location
+        # Use LLM to extract location name and equipment from the request
+        extract_prompt = f"""Extract information from this request: "{user_input}"
+
+If the user is adding equipment to a location, extract:
+- location_name: the location name mentioned
+- equipment_list: list of equipment being added (each with type, optional weight, optional max_weight)
+
+If it's not an equipment addition, respond with "not_equipment_addition".
+
+Return JSON format:
+{{
+    "is_equipment_addition": true/false,
+    "location_name": "string or null",
+    "equipment_list": [{{"type": "string", "weight": number or null, "max_weight": number or null}}] or null
+}}"""
+        
+        try:
+            structured_llm = self.llm.with_structured_output(dict)
+            extraction = structured_llm.invoke(extract_prompt)
+            
+            # Try to parse as dict if it's a Pydantic model
+            if hasattr(extraction, 'model_dump'):
+                extraction = extraction.model_dump()
+            elif isinstance(extraction, str):
+                import json
+                extraction = json.loads(extraction)
+            
+            if extraction.get("is_equipment_addition") and extraction.get("location_name"):
+                location_name = extraction["location_name"]
+                equipment_list = extraction.get("equipment_list", [])
+                
+                # Find similar locations
+                similar_locations = self._find_similar_locations(location_name, locations_with_equipment)
+                
+                if len(similar_locations) > 1:
+                    # Multiple similar locations found - need disambiguation
+                    state["requires_keyboard"] = True
+                    state["keyboard_type"] = "location_disambiguation"
+                    state["keyboard_data"] = {
+                        "locations": [
+                            {"id": loc["id"], "name": loc["name"], "type": loc.get("type")}
+                            for loc in similar_locations
+                        ],
+                        "equipment_list": equipment_list,
+                        "original_user_input": user_input
+                    }
+                    state["response_text"] = "Which location would you like to add the equipment to?"
+                    state["pending_equipment_addition"] = {
+                        "location_name": location_name,
+                        "equipment_list": equipment_list,
+                        "original_user_input": user_input
+                    }
+                    return state
+        except Exception as e:
+            # If extraction fails, continue with normal CRUD flow
+            pass
+        
+        # Add system message with locations and equipment context
         system_message = f"""You are a workout assistant helping the user manage their data.
 
 The user has the following locations and equipment:
@@ -479,7 +559,8 @@ IMPORTANT RULES:
    - Extract max_weight from phrases like "at most X kg", "max X kg", "X kg at most", "X kg max"
    - Extract weight from phrases like "X kg" when it's not clearly a max weight
 3. Equipment type names should be normalized (e.g., "squat rag" should be "squat rack", "deadlift bar" is correct, "bench press bar" is correct)
-4. Always use location names, never location IDs, in all tool calls."""
+4. Always use location names, never location IDs, in all tool calls.
+5. If a location name is ambiguous or unclear, reject the request and explain what the bot can do. Never ask questions."""
         
         state["messages"].append(SystemMessage(content=system_message))
         return state
@@ -495,19 +576,20 @@ IMPORTANT RULES:
             user_height = state.get("user_height")
             user_weight = state.get("user_weight")
             
-            response_parts = []
+            sections = []
             
             # Check what user wants to see
             if "location" in user_input:
                 if locations_with_equipment:
-                    response_parts.append("Your locations:")
+                    loc_section = ["<b>Your locations:</b>"]
                     for loc in locations_with_equipment:
                         loc_str = f"• {loc['name']}"
                         if loc.get("type"):
                             loc_str += f" (type: {loc['type']})"
-                        response_parts.append(loc_str)
+                        loc_section.append(loc_str)
+                    sections.append("\n".join(loc_section))
                 else:
-                    response_parts.append("You don't have any locations stored yet.")
+                    sections.append("You don't have any locations stored yet.")
             
             if "equipment" in user_input or "equip" in user_input:
                 # Check if user specified a location
@@ -525,67 +607,78 @@ IMPORTANT RULES:
                     # Show equipment for specific location
                     loc = next((l for l in locations_with_equipment if l["name"] == specified_location_name), None)
                     if loc:
-                        response_parts.append(f"Equipment at {loc['name']}:")
+                        eq_section = [f"<b>Equipment at {loc['name']}:</b>"]
                         if loc.get("equipment"):
                             for eq in loc["equipment"]:
-                                eq_str = f"• {eq['type']}"
+                                eq_str = f"  • {eq['type']}"
                                 if eq.get("weight"):
                                     eq_str += f" (weight: {eq['weight']}kg)"
                                 if eq.get("max_weight"):
                                     eq_str += f" (max: {eq['max_weight']}kg)"
-                                response_parts.append(eq_str)
+                                eq_section.append(eq_str)
                         else:
-                            response_parts.append("No equipment recorded at this location.")
+                            eq_section.append("No equipment recorded at this location.")
+                        sections.append("\n".join(eq_section))
                 else:
                     # Show all equipment grouped by location
                     if locations_with_equipment:
-                        response_parts.append("Your equipment:")
+                        eq_section = ["<b>Your equipment:</b>"]
                         for loc in locations_with_equipment:
                             if loc.get("equipment"):
-                                response_parts.append(f"\n{loc['name']}:")
+                                eq_section.append(f"\n{loc['name']}:")
                                 for eq in loc["equipment"]:
                                     eq_str = f"  • {eq['type']}"
                                     if eq.get("weight"):
                                         eq_str += f" (weight: {eq['weight']}kg)"
                                     if eq.get("max_weight"):
                                         eq_str += f" (max: {eq['max_weight']}kg)"
-                                    response_parts.append(eq_str)
+                                    eq_section.append(eq_str)
                             else:
-                                response_parts.append(f"\n{loc['name']}: No equipment recorded")
+                                eq_section.append(f"\n{loc['name']}: No equipment recorded")
+                        sections.append("\n".join(eq_section))
                     else:
-                        response_parts.append("You don't have any equipment stored yet.")
+                        sections.append("You don't have any equipment stored yet.")
             
             if "height" in user_input or "weight" in user_input or ("data" in user_input and ("my" in user_input or "show" in user_input)):
-                response_parts.append("Your data:")
+                data_section = ["<b>Your data:</b>"]
                 if user_height:
-                    response_parts.append(f"• Height: {user_height} cm")
+                    data_section.append(f"• Height: {user_height} cm")
                 else:
-                    response_parts.append("• Height: Not set")
+                    data_section.append("• Height: Not set")
                 
                 if user_weight:
-                    response_parts.append(f"• Weight: {user_weight} kg")
+                    data_section.append(f"• Weight: {user_weight} kg")
                 else:
-                    response_parts.append("• Weight: Not set")
+                    data_section.append("• Weight: Not set")
+                sections.append("\n".join(data_section))
             
-            if not response_parts:
+            if not sections:
                 # Generic query - show everything
-                response_parts.append("Your data:")
+                all_sections = []
                 
+                # Data section
+                data_section = ["<b>Your data:</b>"]
                 if user_height or user_weight:
                     if user_height:
-                        response_parts.append(f"• Height: {user_height} cm")
+                        data_section.append(f"• Height: {user_height} cm")
                     if user_weight:
-                        response_parts.append(f"• Weight: {user_weight} kg")
+                        data_section.append(f"• Weight: {user_weight} kg")
+                all_sections.append("\n".join(data_section))
                 
+                # Locations section
                 if locations_with_equipment:
-                    response_parts.append("\nLocations:")
+                    loc_section = ["<b>Your locations:</b>"]
                     for loc in locations_with_equipment:
                         loc_str = f"• {loc['name']}"
                         if loc.get("type"):
                             loc_str += f" (type: {loc['type']})"
-                        response_parts.append(loc_str)
+                        loc_section.append(loc_str)
+                    all_sections.append("\n".join(loc_section))
+                
+                sections = all_sections
             
-            state["response_text"] = "\n".join(response_parts) if response_parts else "I'm not sure what you'd like to see. Try asking about your locations, equipment, or data."
+            # Join sections with double newlines (empty line between sections)
+            state["response_text"] = "\n\n".join(sections) if sections else "I'm not sure what you'd like to see. Try asking about your locations, equipment, or data."
             state["requires_keyboard"] = False
             
             return state
@@ -660,7 +753,51 @@ IMPORTANT RULES:
                     state["error"] = f"Error generating workout: {str(e)}"
                 
             elif intent == "crud_operation":
-                # CRUD operation flow
+                # Check if we have pending equipment addition from disambiguation
+                pending_equipment = state.get("pending_equipment_addition")
+                selected_location_id = state.get("selected_location_id")
+                
+                if pending_equipment and selected_location_id:
+                    # We have a disambiguated location - add equipment directly
+                    locations_with_equipment = state.get("user_locations", [])
+                    selected_location = next(
+                        (loc for loc in locations_with_equipment if loc["id"] == selected_location_id),
+                        None
+                    )
+                    
+                    if selected_location:
+                        equipment_list = pending_equipment.get("equipment_list", [])
+                        if equipment_list:
+                            crud_tools = create_crud_tools(self.engine, user_db_id)
+                            tool_map = {tool.name: tool for tool in crud_tools}
+                            add_equipment_tool = tool_map.get("add_equipment")
+                            
+                            if add_equipment_tool:
+                                results = []
+                                for eq in equipment_list:
+                                    try:
+                                        result = add_equipment_tool.invoke({
+                                            "location_name": selected_location["name"],
+                                            "equipment_type": eq.get("type", ""),
+                                            "weight": eq.get("weight"),
+                                            "max_weight": eq.get("max_weight")
+                                        })
+                                        results.append(result)
+                                    except Exception as e:
+                                        results.append(f"Error adding {eq.get('type', 'equipment')}: {str(e)}")
+                                
+                                # Format success message
+                                if results:
+                                    success_count = sum(1 for r in results if "Successfully" in r or "already exists" in r)
+                                    if success_count == len(results):
+                                        state["crud_result"] = f"Successfully added equipment to {selected_location['name']}."
+                                    else:
+                                        state["crud_result"] = "\n".join(results)
+                                else:
+                                    state["crud_result"] = "Equipment added successfully."
+                                return state
+                
+                # Normal CRUD operation flow
                 crud_tools = create_crud_tools(self.engine, user_db_id)
                 llm_with_tools = self.llm.bind_tools(crud_tools)
                 
@@ -731,14 +868,102 @@ IMPORTANT RULES:
         if intent == "workout_generation":
             if state.get("workout_plan"):
                 workout = state["workout_plan"]
+                exercises = workout.get("exercises", [])
+                
+                # Organize exercises by circuits
+                circuits = {}
+                warmup_exercises = []
+                cooldown_exercises = []
+                ungrouped_exercises = []
+                
+                for exercise in exercises:
+                    exercise_lower = exercise.lower()
+                    if exercise_lower.startswith("warm-up:") or exercise_lower.startswith("warmup:"):
+                        warmup_exercises.append(exercise)
+                    elif exercise_lower.startswith("cool-down:") or exercise_lower.startswith("cooldown:"):
+                        cooldown_exercises.append(exercise)
+                    elif "circuit" in exercise_lower:
+                        # Extract circuit number and sets
+                        circuit_match = re.search(r'circuit\s+(\d+)', exercise_lower)
+                        sets_match = re.search(r'\((\d+)\s+sets?\)', exercise_lower)
+                        
+                        if circuit_match:
+                            circuit_num = int(circuit_match.group(1))
+                            num_sets = int(sets_match.group(1)) if sets_match else None
+                            
+                            if circuit_num not in circuits:
+                                circuits[circuit_num] = {"sets": num_sets, "exercises": []}
+                            
+                            # Extract exercises from the circuit string
+                            # Format: "Circuit 1 (3 sets): Exercise1, Exercise2, Exercise3"
+                            exercise_part = re.sub(r'^circuit\s+\d+\s*\([^)]+\):\s*', '', exercise, flags=re.IGNORECASE).strip()
+                            
+                            # Split by comma to get individual exercises
+                            exercise_items = [ex.strip() for ex in exercise_part.split(',')]
+                            circuits[circuit_num]["exercises"].extend(exercise_items)
+                        else:
+                            ungrouped_exercises.append(exercise)
+                    elif "round" in exercise_lower:
+                        # Also support "Round" format for backward compatibility
+                        round_match = re.search(r'round\s+(\d+)', exercise_lower)
+                        sets_match = re.search(r'\((\d+)\s+sets?\)', exercise_lower)
+                        
+                        if round_match:
+                            circuit_num = int(round_match.group(1))
+                            num_sets = int(sets_match.group(1)) if sets_match else None
+                            
+                            if circuit_num not in circuits:
+                                circuits[circuit_num] = {"sets": num_sets, "exercises": []}
+                            
+                            exercise_part = re.sub(r'^round\s+\d+\s*\([^)]+\):\s*', '', exercise, flags=re.IGNORECASE).strip()
+                            exercise_items = [ex.strip() for ex in exercise_part.split(',')]
+                            circuits[circuit_num]["exercises"].extend(exercise_items)
+                        else:
+                            ungrouped_exercises.append(exercise)
+                    else:
+                        ungrouped_exercises.append(exercise)
+                
+                # Build response
                 response = f"Here's your workout plan:\n\n"
-                response += f"Exercises:\n"
-                for i, exercise in enumerate(workout.get("exercises", []), 1):
-                    response += f"{i}. {exercise}\n"
-                response += f"\nEstimated time: {workout.get('workout_time', 0)} minutes"
+                
+                # Warm-up section
+                if warmup_exercises:
+                    response += "Warm-up:\n"
+                    for exercise in warmup_exercises:
+                        # Remove "Warm-up:" prefix if present
+                        exercise_clean = re.sub(r'^warm-up:\s*', '', exercise, flags=re.IGNORECASE).strip()
+                        response += f"• {exercise_clean}\n"
+                    response += "\n"
+                
+                # Circuits section
+                if circuits:
+                    for circuit_num in sorted(circuits.keys()):
+                        circuit = circuits[circuit_num]
+                        sets_info = f" ({circuit['sets']} sets)" if circuit['sets'] else ""
+                        response += f"Circuit {circuit_num}{sets_info}:\n"
+                        for exercise in circuit["exercises"]:
+                            response += f"  • {exercise}\n"
+                        response += "\n"
+                
+                # Ungrouped exercises (fallback if no circuits detected)
+                if ungrouped_exercises and not circuits:
+                    for i, exercise in enumerate(ungrouped_exercises, 1):
+                        response += f"{i}. {exercise}\n"
+                    response += "\n"
+                
+                # Cool-down section
+                if cooldown_exercises:
+                    response += "Cool-down:\n"
+                    for exercise in cooldown_exercises:
+                        # Remove "Cool-down:" prefix if present
+                        exercise_clean = re.sub(r'^cool-down:\s*', '', exercise, flags=re.IGNORECASE).strip()
+                        response += f"• {exercise_clean}\n"
+                
+                # Add description if available
                 description = workout.get("description", "")
                 if description:
-                    response += f"\n\n{description}"
+                    response += f"\n{description}"
+                
                 state["response_text"] = response
                 state["requires_keyboard"] = False
             elif state.get("requires_keyboard"):
@@ -766,7 +991,8 @@ IMPORTANT RULES:
         
         return state
     
-    async def process(self, user_id: int, user_input: str, selected_location_id: int | str = None) -> dict:
+    async def process(self, user_id: int, user_input: str, selected_location_id: int | str = None, 
+                     pending_equipment: dict = None) -> dict:
         """
         Process a user request.
         
@@ -774,6 +1000,7 @@ IMPORTANT RULES:
             user_id: Telegram user ID
             user_input: User's message text
             selected_location_id: Optional pre-selected location ID (for callback queries)
+            pending_equipment: Optional dict with equipment to add when location is disambiguated
         
         Returns:
             Dictionary with response_text, requires_keyboard, keyboard_type, keyboard_data
@@ -786,6 +1013,9 @@ IMPORTANT RULES:
         
         if selected_location_id:
             initial_state["selected_location_id"] = selected_location_id
+        
+        if pending_equipment:
+            initial_state["pending_equipment_addition"] = pending_equipment
         
         # Run the graph
         final_state = await self.graph.ainvoke(initial_state)

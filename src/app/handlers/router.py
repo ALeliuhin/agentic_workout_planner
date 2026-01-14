@@ -14,7 +14,9 @@ from src.app.keyboards.builders import (
     create_location_selection_keyboard,
     create_location_equipment_confirmation_keyboard,
     create_confirmation_keyboard,
+    create_location_disambiguation_keyboard,
     CALLBACK_PREFIX_LOCATION_SELECT,
+    CALLBACK_PREFIX_LOCATION_DISAMBIGUATE,
     CALLBACK_PREFIX_CONFIRM_ADD_LOCATION_EQUIPMENT,
     CALLBACK_PREFIX_CONFIRM_YES,
     CALLBACK_PREFIX_CONFIRM_NO,
@@ -326,6 +328,101 @@ async def handle_confirmation_no(callback: CallbackQuery) -> None:
         logging.exception("Error handling confirmation no")
 
 
+@router.callback_query(F.data.startswith(CALLBACK_PREFIX_LOCATION_DISAMBIGUATE))
+async def handle_location_disambiguation(callback: CallbackQuery) -> None:
+    """Handle location disambiguation when adding equipment."""
+    try:
+        import json
+        import base64
+        
+        # Extract location ID and optional encoded data from callback
+        parts = callback.data.split(":")
+        location_id_str = parts[1]
+        user_id = callback.from_user.id
+        
+        try:
+            location_id = int(location_id_str)
+        except ValueError:
+            await callback.answer("Invalid location selection.", show_alert=True)
+            return
+        
+        # Get location name
+        global _engine
+        if _engine is None:
+            _engine = get_engine()
+        location_repo = LocationRepository(_engine)
+        location = location_repo.get_by_id(location_id)
+        
+        if not location:
+            await callback.answer("Location not found.", show_alert=True)
+            return
+        
+        # Extract equipment list and original input from callback data if present
+        equipment_list = None
+        original_user_input = None
+        if len(parts) > 2:
+            try:
+                data_b64 = parts[2]
+                data_str = base64.b64decode(data_b64.encode()).decode()
+                data_dict = json.loads(data_str)
+                equipment_list = data_dict.get("equipment")
+                original_user_input = data_dict.get("original_input")
+            except Exception:
+                pass
+        
+        # Edit message to show processing
+        await callback.message.edit_text("Processing...")
+        
+        # Get agent
+        agent = get_agent()
+        
+        # Reconstruct user input
+        if original_user_input and equipment_list:
+            # Replace the ambiguous location name with the selected one
+            user_input = original_user_input
+            # Try to replace the location name in the original input
+            # This is a simple approach - might need refinement
+            for eq in equipment_list:
+                eq_type = eq.get("type", "")
+                if eq_type and eq_type in user_input.lower():
+                    # Equipment is in the input, good
+                    pass
+        else:
+            # Fallback: construct from equipment list if available
+            if equipment_list:
+                eq_types = [eq.get("type", "") for eq in equipment_list if eq.get("type")]
+                equipment_str = " and ".join(eq_types)
+                user_input = f"add {equipment_str} to {location.name}"
+            else:
+                user_input = f"add equipment to {location.name}"
+        
+        # Process with selected location and equipment
+        pending_equipment = None
+        if equipment_list:
+            pending_equipment = {
+                "location_name": location.name,
+                "equipment_list": equipment_list,
+                "original_user_input": original_user_input or user_input
+            }
+        
+        result = await agent.process(user_id, user_input, selected_location_id=location_id, 
+                                    pending_equipment=pending_equipment)
+        
+        # Edit the message with the result
+        keyboard = None
+        if result.get("requires_keyboard"):
+            keyboard = _build_keyboard_from_result(result)
+            if keyboard and not keyboard.inline_keyboard:
+                keyboard = None
+        
+        await callback.message.edit_text(result["response_text"], reply_markup=keyboard)
+        await callback.answer()
+        
+    except Exception as e:
+        await callback.answer("Error processing location selection.", show_alert=True)
+        logging.exception("Error handling location disambiguation")
+
+
 @router.callback_query(F.data.startswith(CALLBACK_PREFIX_CANCEL))
 async def handle_cancel(callback: CallbackQuery) -> None:
     """Handle cancel button."""
@@ -355,6 +452,18 @@ def _build_keyboard_from_result(result: dict):
             for loc in locations
         ]
         return create_location_selection_keyboard(location_rows)
+    
+    elif keyboard_type == "location_disambiguation":
+        locations = keyboard_data.get("locations", [])
+        if not locations:
+            return None
+        equipment_list = keyboard_data.get("equipment_list")
+        original_user_input = keyboard_data.get("original_user_input")
+        return create_location_disambiguation_keyboard(
+            locations, 
+            equipment_list=equipment_list,
+            original_user_input=original_user_input
+        )
     
     elif keyboard_type == "location_equipment_confirmation":
         return create_location_equipment_confirmation_keyboard(
