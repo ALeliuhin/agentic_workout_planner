@@ -67,14 +67,33 @@ async def command_start_handler(message: Message) -> None:
     """
     welcome_text = (
         f"Hello, {hbold(message.from_user.full_name)}!\n\n"
-        "I'm your workout assistant bot. I can help you:\n"
-        "• Generate personalized workout plans\n"
-        "• Manage your locations and equipment\n"
-        "• Track your fitness data\n\n"
-        "You can send me text messages or voice messages. "
-        "Try asking for a workout plan or updating your profile!"
+        "I'm your workout assistant bot.\n"
+        "Type /help to see what I can do."
     )
     await message.answer(welcome_text)
+
+
+@router.message(Command("help"))
+async def command_help_handler(message: Message) -> None:
+    """
+    Show available commands and bot capabilities.
+    """
+    help_text = (
+        "<b>What I can do:</b>\n"
+        "• Generate personalized workout plans based on your locations and equipment.\n"
+        "• Store and manage your locations (e.g. home gym, park, wrestling gym).\n"
+        "• Store and manage your equipment at each location.\n"
+        "• Update your fitness data (height and weight).\n"
+        "• Show your saved locations, equipment and data.\n\n"
+        "<b>Examples:</b>\n"
+        "• \"Generate a full body workout for my home gym\"\n"
+        "• \"Add a location called Home Gym\"\n"
+        "• \"Add deadlift bar and squat rack to Home Gym\"\n"
+        "• \"Set my height to 180 cm and weight to 80 kg\"\n"
+        "• \"Show my locations\" or \"Show equipment at Home Gym\"\n\n"
+        "You can send text or voice messages. Just describe what you want in natural language."
+    )
+    await message.answer(help_text)
 
 
 @router.message(F.voice)
