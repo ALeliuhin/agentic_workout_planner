@@ -13,6 +13,7 @@ from sqlalchemy.engine.result import Row
 
 # Callback data prefixes for different keyboard types
 CALLBACK_PREFIX_LOCATION_SELECT = "loc_select:"
+CALLBACK_PREFIX_LOCATION_DISAMBIGUATE = "loc_disambig:"
 CALLBACK_PREFIX_CONFIRM_ADD_LOCATION = "confirm_add_loc:"
 CALLBACK_PREFIX_CONFIRM_ADD_EQUIPMENT = "confirm_add_eq:"
 CALLBACK_PREFIX_CONFIRM_ADD_LOCATION_EQUIPMENT = "confirm_add_loc_eq:"
@@ -200,6 +201,71 @@ def create_cancel_keyboard(
         callback_data = CALLBACK_PREFIX_CANCEL
     
     builder.button(text=cancel_text, callback_data=callback_data)
+    builder.adjust(1)
+    
+    return builder.as_markup()
+
+
+def create_location_disambiguation_keyboard(
+    locations: List[dict],
+    equipment_list: Optional[List[dict]] = None,
+    original_user_input: Optional[str] = None,
+    callback_prefix: str = CALLBACK_PREFIX_LOCATION_DISAMBIGUATE,
+) -> InlineKeyboardMarkup:
+    """
+    Create an inline keyboard for disambiguating location names when adding equipment.
+    
+    Args:
+        locations: List of location dictionaries with 'id', 'name', and optionally 'type'
+        equipment_list: Optional list of equipment to add (stored in callback for reconstruction)
+        original_user_input: Optional original user input (stored in callback for reconstruction)
+        callback_prefix: Prefix for callback data (default: "loc_disambig:")
+    
+    Returns:
+        InlineKeyboardMarkup with location buttons
+    
+    Example:
+        locations = [
+            {"id": 1, "name": "street workout spot near university", "type": "street"},
+            {"id": 2, "name": "street spot near university", "type": "street"}
+        ]
+        keyboard = create_location_disambiguation_keyboard(locations, equipment_list=[...])
+    """
+    import json
+    import base64
+    
+    builder = InlineKeyboardBuilder()
+    
+    # Encode equipment list and original input in callback data if provided
+    extra_data = ""
+    if equipment_list or original_user_input:
+        data_dict = {}
+        if equipment_list:
+            data_dict["equipment"] = equipment_list
+        if original_user_input:
+            data_dict["original_input"] = original_user_input
+        # Encode as base64 to avoid callback data length issues
+        data_str = json.dumps(data_dict)
+        data_b64 = base64.b64encode(data_str.encode()).decode()
+        extra_data = f":{data_b64}"
+    
+    # Add a button for each location
+    for location in locations:
+        location_id = location["id"]
+        location_name = location["name"]
+        location_type = location.get("type")
+        
+        # Create button text: "Name (Type)" if type exists, otherwise just "Name"
+        if location_type:
+            button_text = f"{location_name} ({location_type})"
+        else:
+            button_text = location_name
+        
+        # Callback data format: "loc_disambig:{location_id}:{base64_encoded_data}"
+        callback_data = f"{callback_prefix}{location_id}{extra_data}"
+        builder.button(text=button_text, callback_data=callback_data)
+    
+    # Adjust button layout: 1 button per row for better readability
     builder.adjust(1)
     
     return builder.as_markup()
