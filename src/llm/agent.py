@@ -11,6 +11,7 @@ from typing import TypedDict, Annotated, Literal
 from typing_extensions import NotRequired
 import json
 import operator
+import re
 
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
@@ -855,14 +856,102 @@ IMPORTANT RULES:
         if intent == "workout_generation":
             if state.get("workout_plan"):
                 workout = state["workout_plan"]
+                exercises = workout.get("exercises", [])
+                
+                # Organize exercises by circuits
+                circuits = {}
+                warmup_exercises = []
+                cooldown_exercises = []
+                ungrouped_exercises = []
+                
+                for exercise in exercises:
+                    exercise_lower = exercise.lower()
+                    if exercise_lower.startswith("warm-up:") or exercise_lower.startswith("warmup:"):
+                        warmup_exercises.append(exercise)
+                    elif exercise_lower.startswith("cool-down:") or exercise_lower.startswith("cooldown:"):
+                        cooldown_exercises.append(exercise)
+                    elif "circuit" in exercise_lower:
+                        # Extract circuit number and sets
+                        circuit_match = re.search(r'circuit\s+(\d+)', exercise_lower)
+                        sets_match = re.search(r'\((\d+)\s+sets?\)', exercise_lower)
+                        
+                        if circuit_match:
+                            circuit_num = int(circuit_match.group(1))
+                            num_sets = int(sets_match.group(1)) if sets_match else None
+                            
+                            if circuit_num not in circuits:
+                                circuits[circuit_num] = {"sets": num_sets, "exercises": []}
+                            
+                            # Extract exercises from the circuit string
+                            # Format: "Circuit 1 (3 sets): Exercise1, Exercise2, Exercise3"
+                            exercise_part = re.sub(r'^circuit\s+\d+\s*\([^)]+\):\s*', '', exercise, flags=re.IGNORECASE).strip()
+                            
+                            # Split by comma to get individual exercises
+                            exercise_items = [ex.strip() for ex in exercise_part.split(',')]
+                            circuits[circuit_num]["exercises"].extend(exercise_items)
+                        else:
+                            ungrouped_exercises.append(exercise)
+                    elif "round" in exercise_lower:
+                        # Also support "Round" format for backward compatibility
+                        round_match = re.search(r'round\s+(\d+)', exercise_lower)
+                        sets_match = re.search(r'\((\d+)\s+sets?\)', exercise_lower)
+                        
+                        if round_match:
+                            circuit_num = int(round_match.group(1))
+                            num_sets = int(sets_match.group(1)) if sets_match else None
+                            
+                            if circuit_num not in circuits:
+                                circuits[circuit_num] = {"sets": num_sets, "exercises": []}
+                            
+                            exercise_part = re.sub(r'^round\s+\d+\s*\([^)]+\):\s*', '', exercise, flags=re.IGNORECASE).strip()
+                            exercise_items = [ex.strip() for ex in exercise_part.split(',')]
+                            circuits[circuit_num]["exercises"].extend(exercise_items)
+                        else:
+                            ungrouped_exercises.append(exercise)
+                    else:
+                        ungrouped_exercises.append(exercise)
+                
+                # Build response
                 response = f"Here's your workout plan:\n\n"
-                response += f"Exercises:\n"
-                for i, exercise in enumerate(workout.get("exercises", []), 1):
-                    response += f"{i}. {exercise}\n"
-                response += f"\nEstimated time: {workout.get('workout_time', 0)} minutes"
+                
+                # Warm-up section
+                if warmup_exercises:
+                    response += "Warm-up:\n"
+                    for exercise in warmup_exercises:
+                        # Remove "Warm-up:" prefix if present
+                        exercise_clean = re.sub(r'^warm-up:\s*', '', exercise, flags=re.IGNORECASE).strip()
+                        response += f"• {exercise_clean}\n"
+                    response += "\n"
+                
+                # Circuits section
+                if circuits:
+                    for circuit_num in sorted(circuits.keys()):
+                        circuit = circuits[circuit_num]
+                        sets_info = f" ({circuit['sets']} sets)" if circuit['sets'] else ""
+                        response += f"Circuit {circuit_num}{sets_info}:\n"
+                        for exercise in circuit["exercises"]:
+                            response += f"  • {exercise}\n"
+                        response += "\n"
+                
+                # Ungrouped exercises (fallback if no circuits detected)
+                if ungrouped_exercises and not circuits:
+                    for i, exercise in enumerate(ungrouped_exercises, 1):
+                        response += f"{i}. {exercise}\n"
+                    response += "\n"
+                
+                # Cool-down section
+                if cooldown_exercises:
+                    response += "Cool-down:\n"
+                    for exercise in cooldown_exercises:
+                        # Remove "Cool-down:" prefix if present
+                        exercise_clean = re.sub(r'^cool-down:\s*', '', exercise, flags=re.IGNORECASE).strip()
+                        response += f"• {exercise_clean}\n"
+                
+                # Add description if available
                 description = workout.get("description", "")
                 if description:
-                    response += f"\n\n{description}"
+                    response += f"\n{description}"
+                
                 state["response_text"] = response
                 state["requires_keyboard"] = False
             elif state.get("requires_keyboard"):

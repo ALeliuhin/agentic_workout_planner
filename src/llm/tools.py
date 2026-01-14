@@ -345,7 +345,7 @@ def create_workout_generation_tool(llm) -> List:
     ) -> str:
         """Generate a workout plan. Equipment info is comma-separated equipment names."""
         try:
-            prompt = f"Generate a workout plan."
+            prompt = f"Generate a workout plan organized into circuits."
             
             if location_name:
                 prompt += f" Location: {location_name}"
@@ -360,6 +360,8 @@ def create_workout_generation_tool(llm) -> List:
             
             if workout_type:
                 prompt += f"\nWorkout type: {workout_type}"
+            
+            prompt += f"\n\nFormat the exercises as a list where exercises are grouped into circuits. Each circuit contains exercises that should be done sequentially, and the entire circuit is repeated for a specified number of sets. Format each exercise string as: 'Circuit 1 (3 sets): Pull-ups, Dips, Squats' or 'Circuit 2 (4 sets): Deadlifts, Bench Press'. Each exercise in a circuit should be listed with its reps/sets info. For example: 'Circuit 1 (3 sets): Pull-ups (8 reps), Dips (10 reps), Squats (15 reps)'. Include warm-up exercises as 'Warm-up: [exercise]' and cool-down exercises as 'Cool-down: [exercise]'."
             
             # Don't include user data in prompt - keep it generic
             
