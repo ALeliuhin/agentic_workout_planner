@@ -576,19 +576,20 @@ IMPORTANT RULES:
             user_height = state.get("user_height")
             user_weight = state.get("user_weight")
             
-            response_parts = []
+            sections = []
             
             # Check what user wants to see
             if "location" in user_input:
                 if locations_with_equipment:
-                    response_parts.append("Your locations:")
+                    loc_section = ["<b>Your locations:</b>"]
                     for loc in locations_with_equipment:
                         loc_str = f"• {loc['name']}"
                         if loc.get("type"):
                             loc_str += f" (type: {loc['type']})"
-                        response_parts.append(loc_str)
+                        loc_section.append(loc_str)
+                    sections.append("\n".join(loc_section))
                 else:
-                    response_parts.append("You don't have any locations stored yet.")
+                    sections.append("You don't have any locations stored yet.")
             
             if "equipment" in user_input or "equip" in user_input:
                 # Check if user specified a location
@@ -606,67 +607,78 @@ IMPORTANT RULES:
                     # Show equipment for specific location
                     loc = next((l for l in locations_with_equipment if l["name"] == specified_location_name), None)
                     if loc:
-                        response_parts.append(f"Equipment at {loc['name']}:")
+                        eq_section = [f"<b>Equipment at {loc['name']}:</b>"]
                         if loc.get("equipment"):
                             for eq in loc["equipment"]:
-                                eq_str = f"• {eq['type']}"
+                                eq_str = f"  • {eq['type']}"
                                 if eq.get("weight"):
                                     eq_str += f" (weight: {eq['weight']}kg)"
                                 if eq.get("max_weight"):
                                     eq_str += f" (max: {eq['max_weight']}kg)"
-                                response_parts.append(eq_str)
+                                eq_section.append(eq_str)
                         else:
-                            response_parts.append("No equipment recorded at this location.")
+                            eq_section.append("No equipment recorded at this location.")
+                        sections.append("\n".join(eq_section))
                 else:
                     # Show all equipment grouped by location
                     if locations_with_equipment:
-                        response_parts.append("Your equipment:")
+                        eq_section = ["<b>Your equipment:</b>"]
                         for loc in locations_with_equipment:
                             if loc.get("equipment"):
-                                response_parts.append(f"\n{loc['name']}:")
+                                eq_section.append(f"\n{loc['name']}:")
                                 for eq in loc["equipment"]:
                                     eq_str = f"  • {eq['type']}"
                                     if eq.get("weight"):
                                         eq_str += f" (weight: {eq['weight']}kg)"
                                     if eq.get("max_weight"):
                                         eq_str += f" (max: {eq['max_weight']}kg)"
-                                    response_parts.append(eq_str)
+                                    eq_section.append(eq_str)
                             else:
-                                response_parts.append(f"\n{loc['name']}: No equipment recorded")
+                                eq_section.append(f"\n{loc['name']}: No equipment recorded")
+                        sections.append("\n".join(eq_section))
                     else:
-                        response_parts.append("You don't have any equipment stored yet.")
+                        sections.append("You don't have any equipment stored yet.")
             
             if "height" in user_input or "weight" in user_input or ("data" in user_input and ("my" in user_input or "show" in user_input)):
-                response_parts.append("Your data:")
+                data_section = ["<b>Your data:</b>"]
                 if user_height:
-                    response_parts.append(f"• Height: {user_height} cm")
+                    data_section.append(f"• Height: {user_height} cm")
                 else:
-                    response_parts.append("• Height: Not set")
+                    data_section.append("• Height: Not set")
                 
                 if user_weight:
-                    response_parts.append(f"• Weight: {user_weight} kg")
+                    data_section.append(f"• Weight: {user_weight} kg")
                 else:
-                    response_parts.append("• Weight: Not set")
+                    data_section.append("• Weight: Not set")
+                sections.append("\n".join(data_section))
             
-            if not response_parts:
+            if not sections:
                 # Generic query - show everything
-                response_parts.append("Your data:")
+                all_sections = []
                 
+                # Data section
+                data_section = ["<b>Your data:</b>"]
                 if user_height or user_weight:
                     if user_height:
-                        response_parts.append(f"• Height: {user_height} cm")
+                        data_section.append(f"• Height: {user_height} cm")
                     if user_weight:
-                        response_parts.append(f"• Weight: {user_weight} kg")
+                        data_section.append(f"• Weight: {user_weight} kg")
+                all_sections.append("\n".join(data_section))
                 
+                # Locations section
                 if locations_with_equipment:
-                    response_parts.append("\nLocations:")
+                    loc_section = ["<b>Your locations:</b>"]
                     for loc in locations_with_equipment:
                         loc_str = f"• {loc['name']}"
                         if loc.get("type"):
                             loc_str += f" (type: {loc['type']})"
-                        response_parts.append(loc_str)
+                        loc_section.append(loc_str)
+                    all_sections.append("\n".join(loc_section))
+                
+                sections = all_sections
             
-            state["response_text"] = "\n".join(response_parts) if response_parts else "I'm not sure what you'd like to see. Try asking about your locations, equipment, or data."
+            # Join sections with double newlines (empty line between sections)
+            state["response_text"] = "\n\n".join(sections) if sections else "I'm not sure what you'd like to see. Try asking about your locations, equipment, or data."
             state["requires_keyboard"] = False
             
             return state
